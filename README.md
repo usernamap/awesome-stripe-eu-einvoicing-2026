@@ -1,6 +1,6 @@
 # Awesome Stripe EU E-Invoicing 2026 (Factur-X PDF/A-3, Peppol BIS 3.0 & XRechnung 3.0)
 
-Curated developer engineering blueprints, standards references, and zero-dependency webhook templates to make **Stripe Billing** (`invoice.finalized`, `credit_note.created`) compliant with **2026–2027 mandatory European B2B e-invoicing** — without hosting Java (`verapdf`/`mustangproject`) or headless Chrome.
+Convert Stripe Billing invoices and credit notes into structured files. This guide covers document generation and verification. Delivery to recipients, network submission and legal compliance depend on your workflow.
 
 ## Why Standard Stripe PDFs Fail 2026 EU B2B E-Invoicing Mandates
 
@@ -15,59 +15,83 @@ Curated developer engineering blueprints, standards references, and zero-depende
 
 ---
 
-## 10-Line Zero-Dependency Stripe Webhook -> Hybrid Factur-X PDF/A-3B (Node.js / Cloudflare Workers / Next.js)
+## Generate a Factur-X PDF from Stripe data in JavaScript
 
-Test live in your browser with zero signup at **[compliance.bltech.tech/guides/stripe-to-facturx](https://compliance.bltech.tech/guides/stripe-to-facturx)** (FR: **[/fr/stripe-vers-factur-x](https://compliance.bltech.tech/fr/stripe-vers-factur-x)**).
+Use a synthetic invoice first. In a webhook integration, [verify Stripe’s signature on the original request body](https://docs.stripe.com/webhooks/signature) and [handle duplicate deliveries](https://docs.stripe.com/webhooks#handle-duplicate-events) before you queue a conversion. These functions take an already verified event or a reviewed invoice or credit note. They send the document and seller details to BLTECH. Remove unrelated metadata and private links first.
+
+The service generates new pages from the invoice. An invoice that totals €120 with €40 already paid should show €80 due. Check that balance, the invoice reference and the recipient before filing or sharing a result.
 
 ```javascript
-// Handles Stripe webhook: invoice.finalized or credit_note.created
-export async function upgradeStripeInvoiceToFacturX(stripeEvent, seller, apiKey) {
-  const stripeInvoice = stripeEvent.data?.object ?? stripeEvent;
-  const pdfBase64 = stripeInvoice.invoice_pdf
-    ? Buffer.from(await (await fetch(stripeInvoice.invoice_pdf)).arrayBuffer()).toString("base64")
-    : undefined;
-
-  const resp = await fetch("https://compliance.bltech.tech/v1/convert/stripe-to-facturx", {
+// Server-side JavaScript with fetch. Run once per approved conversion.
+export async function upgradeStripeInvoiceToFacturX(stripeEvent, seller, apiKey = "") {
+  const { invoice_pdf, hosted_invoice_url, receipt_url, pdf, ...document } =
+    stripeEvent.data?.object ?? stripeEvent;
+  const response = await fetch("https://compliance.bltech.tech/v1/convert/stripe-to-facturx", {
     method: "POST",
+    redirect: "manual",
+    signal: AbortSignal.timeout(20000),
     headers: {
       "Content-Type": "application/json",
-      "Accept": "application/pdf", // or "application/xml" for target_format: "ubl" | "xrechnung" | "cii"
-      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      Accept: "application/pdf",
+      ...(apiKey ? { Authorization: "Bearer " + apiKey } : {}),
     },
-    body: JSON.stringify({
-      stripe_invoice: stripeEvent, // auto-unwraps Event, maps cents, multi-VAT, reverse charge & Credit Notes (381)
-      pdf_base64: pdfBase64,       // optional: preserves 100% of Stripe's branded PDF layout (PDF 1.5+ XRef supported)
-      target_format: "pdf_a3",     // "pdf_a3" | "cii" | "ubl" | "xrechnung"
-      seller,                      // { name, siren, country, iban }
-    }),
+    body: JSON.stringify({ stripe_invoice: document, target_format: "pdf_a3", seller }),
   });
-  return new Uint8Array(await resp.arrayBuffer());
+  const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (response.status !== 200 || type !== "application/pdf") {
+    throw new Error("Conversion refused (HTTP " + response.status + ")");
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const ascii = new TextDecoder("ascii");
+  if (ascii.decode(bytes.slice(0, 5)) !== "%PDF-" ||
+      !ascii.decode(bytes.slice(-1024)).trimEnd().endsWith("%%EOF")) {
+    throw new Error("Invalid or incomplete PDF response");
+  }
+  return bytes;
 }
 ```
 
-## Python (`urllib` Zero Dependencies — Django / FastAPI / Flask)
+## Generate Peppol UBL in Python
+
+This variant returns the XML string. It checks the response type and the UBL invoice or credit note element. Validate the business rules and recipient requirements separately.
 
 ```python
-import json, urllib.request
+import http.client
+import json
+from xml.etree import ElementTree
 
 def stripe_event_to_peppol_ubl(stripe_event: dict, seller: dict, api_key: str = "") -> str:
+    doc = dict((stripe_event.get("data") or {}).get("object") or stripe_event)
+    for field in ("invoice_pdf", "hosted_invoice_url", "receipt_url", "pdf"):
+        doc.pop(field, None)
     headers = {"Content-Type": "application/json", "Accept": "application/xml"}
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(
-        "https://compliance.bltech.tech/v1/convert/stripe-to-facturx",
-        data=json.dumps({"stripe_invoice": stripe_event, "target_format": "ubl", "seller": seller}).encode(),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return r.read().decode("utf-8")
+        headers["Authorization"] = "Bearer " + api_key
+    payload = {"stripe_invoice": doc, "target_format": "ubl", "seller": seller}
+    conn = http.client.HTTPSConnection("compliance.bltech.tech", timeout=20)
+    try:
+        conn.request("POST", "/v1/convert/stripe-to-facturx", json.dumps(payload), headers)
+        res = conn.getresponse()
+        if res.status != 200 or res.headers.get_content_type() != "application/xml":
+            raise ValueError(f"Conversion refused (HTTP {res.status})")
+        xml = res.read().decode("utf-8")
+    finally:
+        conn.close()
+    namespace = "urn:oasis:names:specification:ubl:schema:xsd:"
+    allowed = {"{" + namespace + kind + "-2}" + kind for kind in ("Invoice", "CreditNote")}
+    if ElementTree.fromstring(xml).tag not in allowed:
+        raise ValueError("Unexpected XML document")
+    return xml
 ```
 
-## Essential Companion Compliance Tools (Free Tier-0 Sandbox · Instant Polar Keys from 9 €/mo)
+## Try a sample and check usage
+
+BLTECH operates the API linked in this guide. [Try the Stripe example](https://compliance.bltech.tech/guides/stripe-to-facturx) or [open the French guide](https://compliance.bltech.tech/fr/stripe-vers-factur-x). The [two-invoice example](https://compliance.bltech.tech/tools/csv-to-facturx#two-invoices) lets you compare the generated PDFs with their source rows.
+
+Start without a key. [Compare the free limits, one-time pack and subscriptions](https://compliance.bltech.tech/pricing). A paid key belongs on your server. After a timeout or HTTP 503, [check your balance](https://compliance.bltech.tech/docs/api) with `GET /v1/auth/whoami` before deciding whether to submit again. A balance check costs zero credits. For HTTP 422, inspect the input before retrying.
 
 - **[Live Stripe -> Factur-X / Peppol / XRechnung Converter](https://compliance.bltech.tech/guides/stripe-to-facturx)** (`POST /v1/convert/stripe-to-facturx`)
-- **[Bulk Live EU VIES Art. 138 Proof Pack (EC Sales List / DES / ZM CSV)](https://compliance.bltech.tech/tools/bulk-vies-art138)** — verify Stripe customer VAT IDs in parallel with official EU Commission `consultation_number` proofs
+- **[Bulk Live EU VIES Art. 138 Proof Pack (EC Sales List / DES / ZM CSV)](https://compliance.bltech.tech/tools/bulk-vies-art138)** — check VAT IDs. Provide a requester VAT number if you need a reference and check whether VIES actually returned one
 - **[Pan-EU 2026 E-Invoicing Readiness Checker](https://compliance.bltech.tech/tools/einvoice-readiness-2026)** — 1-call live INSEE SIRENE + EU VIES + OpenPeppol (`0208`/`0225`/`9930`)
 - **[ISO 20022 SEPA `camt.053` Reconciliation & `pain.001` / `pain.008` XML](https://compliance.bltech.tech/tools/camt053-viewer)**
 - **[Remote MCP Server (27 Read-Only Tools for Cursor, Claude Code, VS Code, Codex & Copilot)](https://github.com/usernamap/eu-b2b-compliance-mcp)** — Official MCP Registry `tech.bltech/eu-b2b-compliance-api`
